@@ -78,31 +78,23 @@ class FlowRunCancellingObserver:
                     event.resource["prefect.resource.id"],
                 )
 
-    def _start_polling_task(self, task: asyncio.Task[None]):
-        if task.cancelled():
-            # If the consumer task was cancelled, the observer is shutting down
-            # and we don't need to start the polling task
-            return
-        if exc := task.exception():
-            self.logger.debug(
-                "The FlowRunCancellingObserver websocket failed with an exception. Switching to polling mode.",
-                exc_info=exc,
+    def _start_polling_task(self):
+        self.logger.debug("Starting polling task for cancelled flow runs")
+        self._polling_task = asyncio.create_task(
+            critical_service_loop(
+                workload=self._check_for_cancelled_flow_runs,
+                interval=self.polling_interval,
+                jitter_range=0.3,
             )
-            self._polling_task = asyncio.create_task(
-                critical_service_loop(
-                    workload=self._check_for_cancelled_flow_runs,
-                    interval=self.polling_interval,
-                    jitter_range=0.3,
-                )
+        )
+        self._polling_task.add_done_callback(
+            lambda task: self.logger.error(
+                "Cancellation polling task failed. Execution will continue, but flow run cancellation will fail.",
+                exc_info=task.exception(),
             )
-            self._polling_task.add_done_callback(
-                lambda task: self.logger.error(
-                    "Cancellation polling task failed. Execution will continue, but flow run cancellation will fail.",
-                    exc_info=task.exception(),
-                )
-                if task.exception()
-                else self.logger.debug("Polling task completed")
-            )
+            if task.exception()
+            else self.logger.debug("Polling task completed")
+        )
 
     async def _check_for_cancelled_flow_runs(self):
         if self._is_shutting_down:
@@ -162,8 +154,7 @@ class FlowRunCancellingObserver:
             )
         )
         self._client = await self._exit_stack.enter_async_context(get_client())
-        self._consumer_task = asyncio.create_task(self._consume_events())
-        self._consumer_task.add_done_callback(self._start_polling_task)
+        self._start_polling_task()
         return self
 
     async def __aexit__(self, *exc_info: Any):
